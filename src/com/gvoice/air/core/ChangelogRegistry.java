@@ -26,7 +26,14 @@ public final class ChangelogRegistry {
 
     private static final List<Release> RELEASES = Arrays.asList(
             new Release(
-                    "v2.0.1", "最新正式版", "录屏启动保护",
+                    "v2.0.2", "最新正式版", "修复小米澎湃 OS Root 电源键冲突与无损还原 · 支持临时 Root 失效后经 Shizuku 还原",
+                    Arrays.asList(
+                            "修复小米澎湃 OS / MIUI（含 HyperOS 3/4）Root 模式双轨电源键冲突：写入长按电源键策略时不再触碰 global/power_button_long_press，仅精准操作小米系统键 system/long_press_power_key，彻底避免与小米自研 PowerKeyRule 冲突引发电源键短按锁屏异常或误弹关机菜单。",
+                            "重构一键无损还原与防删键机制：HyperOS 还原永不执行 settings delete 删除电源键项，而是显式写回安全值（power_button_long_press=1、long_press_power_key=备份值或 none）并自动修复旧版残留 5 / launch_google_search 及异常极小长按时长（<150ms）；补齐 android.app.role.ASSISTANT 增量备份还原、--user 0 用户槽适配及无备份兜底恢复，还原失败时保留备份不清空。",
+                            "新增临时 Root 友好的 Shizuku 降级还原通道：即使临时 Root 重启失效，只要启动 Shizuku 仍可直接恢复已冻结官方助手并完成系统电源键无损还原，并在首页自动检测残留电源键覆盖显示快捷「一键还原」入口。"
+                    )),
+            new Release(
+                    "v2.0.1", "正式版", "录屏启动保护",
                     Arrays.asList("录屏窗口优先于语音与圈选匹配，录屏启动时取消待执行的助手转接，避免误返回。")),
             new Release(
                     "v2.0.0", "正式版",

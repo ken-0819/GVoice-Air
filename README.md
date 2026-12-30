@@ -10,7 +10,7 @@
   <a href="LICENSE"><img alt="Apache 2.0" src="https://img.shields.io/badge/License-Apache--2.0-5D6472?style=flat-square"></a>
 </p>
 <p align="center">
-  <a href="https://github.com/ken-0819/GVoice-Air/releases/download/v2.0.1/GVoice-Air-2.0.1.apk"><strong>下载 v2.0.1 APK</strong></a> ·
+  <a href="https://github.com/ken-0819/GVoice-Air/releases/download/v2.0.2/GVoice-Air-2.0.2.apk"><strong>下载 v2.0.2 APK</strong></a> ·
   <a href="https://github.com/ken-0819/GVoice-Air/releases">全部版本</a> ·
   <a href="https://github.com/ken-0819/GVoice-Air/issues">反馈问题</a>
 </p>
