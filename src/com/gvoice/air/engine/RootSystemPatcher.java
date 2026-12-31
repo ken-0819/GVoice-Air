@@ -108,6 +108,10 @@ public final class RootSystemPatcher {
                 if (isCorruptedTinyTimeout(dur)) {
                     return true;
                 }
+                String lpt = Settings.Secure.getString(ctx.getContentResolver(), "long_press_timeout");
+                if (isMissingOrCorruptedTinyTimeout(lpt)) {
+                    return true;
+                }
             } else {
                 String globalPwr = Settings.Global.getString(ctx.getContentResolver(), "power_button_long_press");
                 if ("5".equals(trimSafe(globalPwr))) {
@@ -215,6 +219,14 @@ public final class RootSystemPatcher {
             appendSettingsPut(cmd, "secure", "assist_screenshot_enabled", "1");
         }
 
+        boolean hyperOsTimeoutWasBroken = false;
+        if ("HyperOS".equals(oem.romFamily) && patchPowerKey) {
+            try {
+                String lptNow = Settings.Secure.getString(ctx.getContentResolver(), "long_press_timeout");
+                hyperOsTimeoutWasBroken = isMissingOrCorruptedTinyTimeout(lptNow);
+            } catch (Throwable ignored) {}
+        }
+
         if (patchPowerKey) {
             cmd.append(buildEnablePowerKeyAssistantCmd(oem.romFamily));
         }
@@ -224,6 +236,7 @@ public final class RootSystemPatcher {
         cmd.append("echo pwr=$(").append(settingsGetExpr("global", "power_button_long_press")).append(")");
         if ("HyperOS".equals(oem.romFamily)) {
             cmd.append("; echo mi_pwr=$(").append(settingsGetExpr("system", "long_press_power_key")).append(")");
+            cmd.append("; echo lpt=$(").append(settingsGetExpr("secure", "long_press_timeout")).append(")");
         } else if ("ColorOS".equals(oem.romFamily)) {
             cmd.append("; echo oplus_q=$(").append(settingsGetExpr("system", "quick_turn_on_voice_assistant")).append(")");
         }
@@ -246,6 +259,9 @@ public final class RootSystemPatcher {
                 summary = targetSupportsNativeAssist
                         ? ("Root 已直改为 " + targetName + "（含长按电源键底层直通）")
                         : ("Root 电源键底层直通已生效 → 长按电源键直唤 " + targetName);
+                if (hyperOsTimeoutWasBroken) {
+                    summary += "；已补齐系统长按延迟 400ms（如仍秒弹请重启一次生效）";
+                }
             } else {
                 summary = "Root 已直改默认助理为 " + systemAssistLabel + "（保留原厂电源键）";
             }
@@ -424,6 +440,14 @@ public final class RootSystemPatcher {
                 fallbackVis
         );
 
+        boolean hyperOsTimeoutWasBroken = false;
+        if ("HyperOS".equals(oem.romFamily)) {
+            try {
+                String lptNow = Settings.Secure.getString(ctx.getContentResolver(), "long_press_timeout");
+                hyperOsTimeoutWasBroken = isMissingOrCorruptedTinyTimeout(lptNow);
+            } catch (Throwable ignored) {}
+        }
+
         boolean settingsOk = true;
         if (!restoreCmd.isEmpty()) {
             String fullCmd = restoreCmd + "echo restore_done";
@@ -436,9 +460,14 @@ public final class RootSystemPatcher {
 
         if (unfreezeOk && settingsOk) {
             Prefs.clearRootBackups(ctx);
-            String msg = "HyperOS".equals(oem.romFamily)
-                    ? ("已通过 " + usedChannel + " 还原小米电源键与系统改动（建议重启一次手机彻底生效）")
-                    : ("已通过 " + usedChannel + " 还原全部系统改动与官方助手");
+            String msg;
+            if ("HyperOS".equals(oem.romFamily)) {
+                msg = hyperOsTimeoutWasBroken
+                        ? ("已通过 " + usedChannel + " 还原小米电源键并修复缺失的长按延迟（400ms），建议重启一次手机彻底生效")
+                        : ("已通过 " + usedChannel + " 还原小米电源键与系统改动（建议重启一次手机彻底生效）");
+            } else {
+                msg = "已通过 " + usedChannel + " 还原全部系统改动与官方助手";
+            }
             LogStore.ok("[" + usedChannel + " 系统还原] " + msg + " | " + detail.toString().replace("\n", " · "));
             return new PatchResult(true, msg, detail.toString());
         }
@@ -453,9 +482,13 @@ public final class RootSystemPatcher {
         StringBuilder cmd = new StringBuilder();
         if ("HyperOS".equals(romFamily)) {
             // 小米澎湃 OS / MIUI 专属安全策略：
-            // 仅写入系统快捷手势键 system/long_press_power_key=launch_google_search，
-            // 绝不改写 global/power_button_long_press=5，避免与小米 PowerKeyRule / MiuiShortcutTriggerHelper
-            // 双轨冲突导致电源键短按锁屏失效或误弹关机菜单。
+            // 1. 先自愈缺失（null）或异常极小（<150ms）的 secure/long_press_timeout（补写 400ms），
+            //    避免小米 MiuiShortcutTriggerHelper 兜底读出 0ms 导致开启长按电源键后轻碰就瞬间触发长按；
+            // 2. 若存在旧版残留的 global/power_button_long_press=5，自动清理回 1，绝不主动写入 5；
+            // 3. 仅写入小米系统快捷手势键 system/long_press_power_key=launch_google_search。
+            appendHyperOsTimeoutHealCmd(cmd);
+            cmd.append("cur_gp=$(settings get global power_button_long_press 2>/dev/null); ")
+                    .append("[ \"$cur_gp\" = \"5\" ] && (settings put global power_button_long_press 1 2>/dev/null || true) || true; ");
             appendSettingsPut(cmd, "system", "long_press_power_key", "launch_google_search");
             return cmd.toString();
         }
@@ -540,11 +573,9 @@ public final class RootSystemPatcher {
                     ? trimmedMi : "none";
             appendSettingsPut(cmd, "system", "long_press_power_key", safeMiPwr);
 
-            // 自愈异常极小长按阈值（<150ms），避免短按电源键被系统误判为长按而无法锁屏
-            cmd.append("dur=$(settings get global power_button_long_press_duration_ms 2>/dev/null); ")
-                    .append("case \"$dur\" in ''|*[!0-9]*) ;; *) [ \"$dur\" -lt 150 ] && settings delete global power_button_long_press_duration_ms 2>/dev/null || true ;; esac; ");
-            cmd.append("lpt=$(").append(settingsGetExpr("secure", "long_press_timeout")).append("); ")
-                    .append("case \"$lpt\" in ''|*[!0-9]*) ;; *) [ \"$lpt\" -lt 150 ] && (settings --user 0 put secure long_press_timeout 400 2>/dev/null || settings put secure long_press_timeout 400 2>/dev/null || true) ;; esac; ");
+            // 自愈缺失（null）或异常极小（<150ms）的长按时长，避免小米 MiuiShortcutTriggerHelper
+            // 兜底返回 mDefaultLongPressTimeOut=0 导致电源键轻碰即触发长按、无法短按锁屏
+            appendHyperOsTimeoutHealCmd(cmd);
         } else {
             if (origPowerLong != null) {
                 appendRestoreSetting(cmd, "global", "power_button_long_press", origPowerLong);
@@ -730,6 +761,15 @@ public final class RootSystemPatcher {
         return true;
     }
 
+    private static void appendHyperOsTimeoutHealCmd(StringBuilder cmd) {
+        cmd.append("dur=$(settings get global power_button_long_press_duration_ms 2>/dev/null); ")
+                .append("case \"$dur\" in ''|*[!0-9]*) ;; *) [ \"$dur\" -lt 150 ] && (settings delete global power_button_long_press_duration_ms 2>/dev/null || true) || true ;; esac; ");
+        cmd.append("lpt=$(").append(settingsGetExpr("secure", "long_press_timeout")).append("); ")
+                .append("case \"$lpt\" in ''|*[!0-9]*) ")
+                .append("(settings --user 0 put secure long_press_timeout 400 2>/dev/null || settings put secure long_press_timeout 400 2>/dev/null || cmd settings put --user 0 secure long_press_timeout 400 2>/dev/null || true) ;; ")
+                .append("*) [ \"$lpt\" -lt 150 ] && (settings --user 0 put secure long_press_timeout 400 2>/dev/null || settings put secure long_press_timeout 400 2>/dev/null || cmd settings put --user 0 secure long_press_timeout 400 2>/dev/null || true) || true ;; esac; ");
+    }
+
     private static boolean isCorruptedTinyTimeout(String raw) {
         String t = trimSafe(raw);
         if (!isDigits(t)) return false;
@@ -738,6 +778,18 @@ public final class RootSystemPatcher {
             return ms >= 0L && ms < 150L;
         } catch (Throwable ignored) {
             return false;
+        }
+    }
+
+    static boolean isMissingOrCorruptedTinyTimeout(String raw) {
+        if (isBlankOrNull(raw)) return true;
+        String t = trimSafe(raw);
+        if (!isDigits(t)) return true;
+        try {
+            long ms = Long.parseLong(t);
+            return ms < 150L;
+        } catch (Throwable ignored) {
+            return true;
         }
     }
 }
