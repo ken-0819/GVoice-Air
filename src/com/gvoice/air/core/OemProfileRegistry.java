@@ -6,7 +6,6 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
-import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -42,6 +41,7 @@ public final class OemProfileRegistry {
     public static final class OemProfile {
         public final String romFamily;
         public final String romName;
+        public final boolean checkOriginOsPanel;
         public final String brandGroup;
         public final String officialAssistantName;
         public final String wakePhrase;
@@ -66,10 +66,16 @@ public final class OemProfileRegistry {
                 Map<String, SlotAdvice> slotAdvices, Map<String, String> defaultSlotTargets) {
             this.romFamily = romFamily;
             this.romName = romName;
+            this.checkOriginOsPanel = OriginOsGuard.needsPanelCheck(romFamily, romName, android.os.Build.VERSION.SDK_INT);
             this.brandGroup = brandGroup;
             this.officialAssistantName = officialAssistantName;
             this.wakePhrase = wakePhrase;
             this.officialCircleName = officialCircleName;
+            // 仅在 OriginOS 7 的拦截规则中排除系统 AI 组件，保留原有的设备检测结果。
+            if (checkOriginOsPanel) {
+                officialAssistantPkgs = new ArrayList<>(officialAssistantPkgs);
+                officialAssistantPkgs.removeIf(OriginOsGuard::isSystemComponent);
+            }
             this.officialAssistantPkgs = Collections.unmodifiableList(officialAssistantPkgs);
             this.officialCirclePkgs = Collections.unmodifiableList(officialCirclePkgs);
             this.safeFreezeAssistantPkgs = Collections.unmodifiableList(safeFreezeAssistantPkgs);
@@ -91,15 +97,11 @@ public final class OemProfileRegistry {
         }
 
         public Set<String> allInterceptPackages(Context ctx) {
-            Set<String> all = new LinkedHashSet<>(officialAssistantPkgs);
-            all.addAll(Prefs.getCustomInterceptPackages(ctx));
-            return all;
+            return Prefs.RuleType.VOICE.activePackages(ctx, this);
         }
 
         public Set<String> allCircleInterceptPackages(Context ctx) {
-            Set<String> all = new LinkedHashSet<>(officialCirclePkgs);
-            all.addAll(Prefs.getCustomCirclePackages(ctx));
-            return all;
+            return Prefs.RuleType.CIRCLE.activePackages(ctx, this);
         }
     }
 

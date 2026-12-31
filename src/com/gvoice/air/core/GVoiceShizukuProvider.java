@@ -46,6 +46,8 @@ public class GVoiceShizukuProvider extends ShizukuProvider {
                         Thread.sleep(600);
                         if (!ShizukuBridge.isGranted()) return;
                         String preferred = Prefs.getInterceptReplaceTarget(appCtx);
+                        // 应用内通话独立于系统助理。升级、重启或 Shizuku 重连时保留用户的选择。
+                        if (Prefs.isAppVoiceTarget(preferred)) return;
                         AiTargetCatalog.AiItem prefItem = AiTargetCatalog.find(preferred);
                         if (!prefItem.systemBuiltIn && !Prefs.TARGET_NONE.equals(preferred)) {
                             String prefPkg = prefItem.findInstalledPackage(appCtx);

@@ -1,6 +1,7 @@
 package com.gvoice.air;
 
 import android.app.Activity;
+import android.content.Context;
 import android.content.Intent;
 import android.os.Bundle;
 import android.os.Handler;
@@ -56,14 +57,32 @@ public class QuickTriggerActivity extends Activity {
         } else {
             targetId = Prefs.getInterceptReplaceTarget(this);
         }
+        // 公开快捷入口不能按外部传入的 ID 擅自选择新的应用内通话目标。
+        if (Prefs.isAppVoiceTarget(targetId) && !targetId.equals(Prefs.getInterceptReplaceTarget(this))) {
+            safeFinish();
+            return;
+        }
         final String finalTargetId = targetId;
         final String src = fromTile ? "快捷磁贴" : "快捷入口";
 
         long delayMs = fromTile ? 220L : 30L;
         handler.removeCallbacksAndMessages(null);
+        if (Prefs.TARGET_CHATGPT_APP_VOICE.equals(targetId)
+                && Prefs.getAppVoiceMode(this) != Prefs.CALL_FOREGROUND) {
+            // 立即结束中转页，避免在前台留一个透明窗口。延迟任务只持有应用上下文。
+            Context app = getApplicationContext();
+            safeFinish();
+            new Handler(Looper.getMainLooper()).postDelayed(() -> {
+                if (!finalTargetId.equals(Prefs.getInterceptReplaceTarget(app))) return;
+                GoogleTriggerEngine.triggerTargetAsync(app, finalTargetId, src, true, res -> {
+                    if (!res.ok) Toast.makeText(app, res.channel, Toast.LENGTH_SHORT).show();
+                });
+            }, delayMs);
+            return;
+        }
         handler.postDelayed(() -> {
             GoogleTriggerEngine.triggerTargetAsync(getApplicationContext(), finalTargetId, src, true, res -> {
-                if (!res.ok) {
+                if (!res.ok && !res.unconfirmed) {
                     Toast.makeText(getApplicationContext(),
                             "唤起失败：" + res.channel + "，请打开 GVoice Air 检查日志",
                             Toast.LENGTH_SHORT).show();

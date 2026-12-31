@@ -2,8 +2,12 @@ package com.gvoice.air.core;
 
 import android.content.Context;
 import android.content.SharedPreferences;
+import com.gvoice.air.engine.AssistantSetupHelper;
 import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Locale;
 import java.util.Set;
+import java.util.regex.Pattern;
 
 public final class Prefs {
     private static final String FILE = "gvoice_air_prefs";
@@ -24,7 +28,9 @@ public final class Prefs {
     public static final String TARGET_GOOGLE_VOICE = "voice";
     public static final String TARGET_CTS = "cts";
     public static final String TARGET_GEMINI_APP = "gemini_app";
+    public static final String TARGET_GEMINI_LIVE = "gemini_live";
     public static final String TARGET_CHATGPT_VOICE = "chatgpt_voice";
+    public static final String TARGET_CHATGPT_APP_VOICE = "chatgpt_app_voice";
     public static final String TARGET_CHATGPT_CHAT = "chatgpt_chat";
     public static final String TARGET_MUSE_VOICE = "muse_voice";
     public static final String TARGET_MUSE = "muse";
@@ -180,9 +186,45 @@ public final class Prefs {
         sp(ctx).edit().putBoolean("intercept_official_enabled", enabled).apply();
     }
 
+    public static boolean isAppVoiceTarget(String targetId) {
+        return TARGET_CHATGPT_APP_VOICE.equals(targetId) || TARGET_GEMINI_LIVE.equals(targetId);
+    }
+
+    public static final int CALL_FOREGROUND = 0;
+    public static final int CALL_BACKGROUND = 1;
+    public static final int CALL_BUBBLE = 2;
+
+    public static int getAppVoiceMode(Context ctx) {
+        int mode = sp(ctx).getInt("app_voice_mode", CALL_BUBBLE);
+        return mode == CALL_BACKGROUND || mode == CALL_BUBBLE ? mode : CALL_FOREGROUND;
+    }
+
+    public static void setAppVoiceMode(Context ctx, int mode) {
+        if (mode >= CALL_FOREGROUND && mode <= CALL_BUBBLE) {
+            sp(ctx).edit().putInt("app_voice_mode", mode).apply();
+        }
+    }
+
+    public static boolean requestGeminiScreenShare(Context ctx) {
+        return sp(ctx).getBoolean("gemini_live_share", true);
+    }
+
+    public static void setGeminiScreenShare(Context ctx, boolean request) {
+        sp(ctx).edit().putBoolean("gemini_live_share", request).apply();
+    }
+
+    public static boolean requestChatGptScreenShare(Context ctx) {
+        return sp(ctx).getBoolean("chatgpt_voice_share", false);
+    }
+
+    public static void setChatGptScreenShare(Context ctx, boolean request) {
+        sp(ctx).edit().putBoolean("chatgpt_voice_share", request).apply();
+    }
+
     public static boolean isGoogleTarget(String targetId) {
         return TARGET_GOOGLE_VOICE.equals(targetId)
                 || TARGET_GEMINI_APP.equals(targetId)
+                || TARGET_GEMINI_LIVE.equals(targetId)
                 || TARGET_CTS.equals(targetId);
     }
 
@@ -225,48 +267,87 @@ public final class Prefs {
         sp(ctx).edit().putBoolean("intercept_circle_to_google", v).apply();
     }
 
-    public static Set<String> getCustomCirclePackages(Context ctx) {
-        Set<String> raw = sp(ctx).getStringSet("intercept_custom_circle_pkgs", null);
-        Set<String> out = new LinkedHashSet<>();
-        if (raw != null) {
-            for (String s : raw) {
-                if (s != null && !s.trim().isEmpty()) out.add(s.trim());
-            }
+    public enum RuleType {
+        VOICE("语音拦截", "intercept_custom_pkgs", "intercept_disabled_pkgs"),
+        CIRCLE("圈选替换", "intercept_custom_circle_pkgs", "intercept_disabled_circle_pkgs");
+
+        public final String label;
+        private final String customKey;
+        private final String disabledKey;
+
+        RuleType(String label, String customKey, String disabledKey) {
+            this.label = label;
+            this.customKey = customKey;
+            this.disabledKey = disabledKey;
         }
-        return out;
-    }
 
-    public static void addCustomCirclePackage(Context ctx, String pkg) {
-        if (pkg == null || pkg.trim().isEmpty()) return;
-        Set<String> cur = getCustomCirclePackages(ctx);
-        cur.add(pkg.trim());
-        sp(ctx).edit().putStringSet("intercept_custom_circle_pkgs", cur).apply();
-    }
-
-    public static void clearCustomCirclePackages(Context ctx) {
-        sp(ctx).edit().remove("intercept_custom_circle_pkgs").apply();
-    }
-
-    public static Set<String> getCustomInterceptPackages(Context ctx) {
-        Set<String> raw = sp(ctx).getStringSet("intercept_custom_pkgs", null);
-        Set<String> out = new LinkedHashSet<>();
-        if (raw != null) {
-            for (String s : raw) {
-                if (s != null && !s.trim().isEmpty()) out.add(s.trim());
-            }
+        public List<String> builtIn(OemProfileRegistry.OemProfile profile) {
+            return this == VOICE ? profile.officialAssistantPkgs : profile.officialCirclePkgs;
         }
-        return out;
+
+        public boolean isDisabled(Context ctx, String pkg) {
+            Set<String> disabled = sp(ctx).getStringSet(disabledKey, null);
+            return disabled != null && disabled.contains(pkg);
+        }
+
+        public boolean canAddCustom(Context ctx, String pkg) {
+            // 圈选的目标应用不能再作为触发来源。
+            if (this == CIRCLE && (AssistantSetupHelper.PKG_GOOGLE.equals(pkg)
+                    || AssistantSetupHelper.PKG_GEMINI.equals(pkg))) return false;
+            return canAddPackage(ctx, pkg);
+        }
+
+        private Set<String> customPackages(Context ctx) {
+            Set<String> out = new LinkedHashSet<>();
+            Set<String> custom = sp(ctx).getStringSet(customKey, null);
+            if (custom != null) {
+                for (String s : custom) {
+                    String pkg = s == null ? "" : s.trim();
+                    if (canAddCustom(ctx, pkg)) out.add(pkg);
+                }
+            }
+            return out;
+        }
+
+        public Set<String> activePackages(Context ctx, OemProfileRegistry.OemProfile profile) {
+            Set<String> active = new LinkedHashSet<>(builtIn(profile));
+            active.addAll(customPackages(ctx));
+            Set<String> disabled = sp(ctx).getStringSet(disabledKey, null);
+            if (disabled != null) active.removeAll(disabled);
+            return active;
+        }
+
+        // 删除后也要阻止包名前缀、窗口标题等自动匹配再次命中。重新加入时撤销该记录。
+        public boolean setEnabled(Context ctx, OemProfileRegistry.OemProfile profile,
+                                  String pkg, boolean enabled) {
+            if (pkg == null || pkg.trim().isEmpty()) return false;
+            pkg = pkg.trim();
+            boolean builtIn = builtIn(profile).contains(pkg);
+            if (enabled && !builtIn && !canAddCustom(ctx, pkg)) return false;
+            SharedPreferences prefs = sp(ctx);
+            Set<String> custom = customPackages(ctx);
+            if (!enabled && !builtIn && !custom.contains(pkg)) return false;
+            Set<String> disabled = new LinkedHashSet<>();
+            Set<String> previous = prefs.getStringSet(disabledKey, null);
+            if (previous != null) disabled.addAll(previous);
+            boolean changed = enabled && !builtIn ? custom.add(pkg) : custom.remove(pkg);
+            changed |= enabled ? disabled.remove(pkg) : disabled.add(pkg);
+            if (changed) prefs.edit().putStringSet(customKey, custom).putStringSet(disabledKey, disabled).apply();
+            return changed;
+        }
     }
 
-    public static void addCustomInterceptPackage(Context ctx, String pkg) {
-        if (pkg == null || pkg.trim().isEmpty()) return;
-        Set<String> cur = getCustomInterceptPackages(ctx);
-        cur.add(pkg.trim());
-        sp(ctx).edit().putStringSet("intercept_custom_pkgs", cur).apply();
-    }
+    private static final Pattern PACKAGE_NAME =
+            Pattern.compile("[A-Za-z][A-Za-z0-9_]*(?:\\.[A-Za-z][A-Za-z0-9_]*)+");
 
-    public static void clearCustomInterceptPackages(Context ctx) {
-        sp(ctx).edit().remove("intercept_custom_pkgs").apply();
+    public static boolean canAddPackage(Context ctx, String pkg) {
+        if (pkg == null || pkg.length() > 255 || !PACKAGE_NAME.matcher(pkg).matches()) return false;
+        String low = pkg.toLowerCase(Locale.ROOT);
+        return !ctx.getPackageName().equalsIgnoreCase(pkg) && !OriginOsGuard.isSystemComponent(low)
+                && !low.equals("com.android.systemui") && !low.equals("com.android.settings")
+                && !low.equals("com.vivo.settings") && !low.equals("com.miui.securitycenter")
+                && !low.equals("com.coloros.settings") && !low.contains("launcher")
+                && !low.contains("inputmethod") && !low.contains("gboard") && !low.contains("keyboard");
     }
 
     // --- 系统冲突避让保护 ---

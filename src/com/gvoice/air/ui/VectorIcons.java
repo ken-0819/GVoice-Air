@@ -50,11 +50,13 @@ public final class VectorIcons {
         if (Prefs.TARGET_CTS.equals(targetId)) {
             return Icon.CIRCLE_SEARCH;
         }
-        if (Prefs.TARGET_GOOGLE_VOICE.equals(targetId) || Prefs.TARGET_GEMINI_APP.equals(targetId)) {
+        if (Prefs.TARGET_GOOGLE_VOICE.equals(targetId) || Prefs.TARGET_GEMINI_APP.equals(targetId)
+                || Prefs.TARGET_GEMINI_LIVE.equals(targetId)) {
             return Icon.SPARKLE;
         }
         if (Prefs.TARGET_DOUBAO.equals(targetId)
                 || Prefs.TARGET_CHATGPT_VOICE.equals(targetId)
+                || Prefs.TARGET_CHATGPT_APP_VOICE.equals(targetId)
                 || Prefs.TARGET_MUSE_VOICE.equals(targetId)
                 || Prefs.TARGET_GROK_VOICE.equals(targetId)
                 || Prefs.TARGET_GROK.equals(targetId)

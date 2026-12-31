@@ -42,6 +42,7 @@ import com.gvoice.air.core.GVoiceApp;
 import com.gvoice.air.core.LogStore;
 import com.gvoice.air.core.OemProfileRegistry;
 import com.gvoice.air.core.Prefs;
+import com.gvoice.air.core.Prefs.RuleType;
 import com.gvoice.air.core.RootBridge;
 import com.gvoice.air.core.ShizukuBridge;
 import com.gvoice.air.core.UpdateChecker;
@@ -54,6 +55,7 @@ import com.gvoice.air.service.KeepAliveService;
 import com.gvoice.air.service.VolumeKeyAccessibilityService;
 import com.gvoice.air.ui.DonateSheet;
 import com.gvoice.air.ui.GlassUiKit;
+import com.gvoice.air.ui.InterceptRulesDialog;
 import com.gvoice.air.ui.UpdateDialog;
 import com.gvoice.air.ui.VectorIcons;
 import java.util.ArrayList;
@@ -98,6 +100,8 @@ public class MainActivity extends Activity implements LogStore.Listener {
     private IconButtonHandle heroCtsBtn;
     private TextView heroModelValueBadge;
     private TextView heroStatusView;
+    private LinearLayout callModeRow;
+    private LinearLayout geminiShareRow;
     private final Map<String, TextView> heroAiChips = new HashMap<>();
 
     // 功能页 Root 模式（系统层直改）卡片引用
@@ -120,7 +124,8 @@ public class MainActivity extends Activity implements LogStore.Listener {
 
     // 官方助手拦截卡片引用
 
-    private TextView interceptPkgsText;
+    private TextView btnVoiceRules;
+    private TextView btnCircleRules;
     private TextView captureStatusText;
     private TextView btnCaptureAdd;
     private TextView btnCaptureAddCircle;
@@ -811,7 +816,9 @@ public class MainActivity extends Activity implements LogStore.Listener {
                         v.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK);
                         Prefs.setInterceptReplaceTarget(this, item.id);
                         syncPrimaryAiViews();
-                        heroStatusView.setText("已切换默认 AI 为「" + item.shortName + "」，点击上方主按钮或手势即可唤起");
+                        if (Prefs.isAppVoiceTarget(item.id)) modelBar.performClick();
+                        heroStatusView.setText(Prefs.isAppVoiceTarget(item.id) ? item.desc
+                                : "已切换默认 AI 为「" + item.shortName + "」，点击上方主按钮或手势即可唤起");
                         heroStatusView.setTextColor(theme.accent);
                         LogStore.info("首选 AI 切换为 -> " + item.shortName);
                     });
@@ -840,7 +847,8 @@ public class MainActivity extends Activity implements LogStore.Listener {
                 Prefs.getInterceptReplaceTarget(this), id -> {
                     Prefs.setInterceptReplaceTarget(this, id);
                     syncPrimaryAiViews();
-                    heroStatusView.setText("默认 AI 已切换为「" + AiTargetCatalog.shortName(id) + "」");
+                    heroStatusView.setText(Prefs.isAppVoiceTarget(id) ? AiTargetCatalog.find(id).desc
+                            : "默认 AI 已切换为「" + AiTargetCatalog.shortName(id) + "」");
                     heroStatusView.setTextColor(theme.accent);
                 }));
         modelDrawer.addView(btnAllModels, amLp);
@@ -866,6 +874,36 @@ public class MainActivity extends Activity implements LogStore.Listener {
                     theme.textSecondary, 14f));
         });
 
+        if (Build.VERSION.SDK_INT >= 33) {
+            callModeRow = new LinearLayout(this);
+            callModeRow.setOrientation(LinearLayout.VERTICAL);
+            GlassUiKit.PillSegmentView mode = new GlassUiKit.PillSegmentView(this, theme,
+                    new String[]{"留在应用", "直接后台", "悬浮球"}, Prefs.getAppVoiceMode(this));
+            mode.setOnSelectListener(i -> Prefs.setAppVoiceMode(this, i));
+            callModeRow.addView(mode, topMarginLp(8));
+            TextView tip = new TextView(this);
+            tip.setText(Build.VERSION.SDK_INT >= 34
+                    ? "后台和悬浮球使用 Shizuku 临时副屏，需开启 ChatGPT「后台对话」。点球返回通话，长按隐藏。设备不支持时可选「留在应用」。"
+                    : "后台和悬浮球需 Shizuku，接通后自动回原应用。点球返回通话，长按隐藏。");
+            tip.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+            tip.setTextColor(theme.textSecondary);
+            callModeRow.addView(tip, topMarginLp(6));
+            if (Build.VERSION.SDK_INT >= 34) {
+                addShareSwitch(callModeRow, "ChatGPT", "通话时请求共享屏幕",
+                        "接通后短暂显示 ChatGPT 并请求共享。请在系统页确认范围。关闭后只启动语音。",
+                        Prefs.requestChatGptScreenShare(this), v -> Prefs.setChatGptScreenShare(this, v));
+            }
+            callModeRow.setVisibility(Prefs.TARGET_CHATGPT_APP_VOICE.equals(initialTarget) ? View.VISIBLE : View.GONE);
+            card.addView(callModeRow);
+        }
+        geminiShareRow = new LinearLayout(this);
+        geminiShareRow.setOrientation(LinearLayout.VERTICAL);
+        addShareSwitch(geminiShareRow, "Gemini Live", "共享整个屏幕",
+                "唤醒时请求与 Gemini Live 共享屏幕，需在系统中确认。关闭后只启动语音。",
+                Prefs.requestGeminiScreenShare(this), v -> Prefs.setGeminiScreenShare(this, v));
+        geminiShareRow.setVisibility(Prefs.TARGET_GEMINI_LIVE.equals(initialTarget) ? View.VISIBLE : View.GONE);
+        card.addView(geminiShareRow);
+
         heroStatusView = new TextView(this);
         heroStatusView.setText("点上方「切换」展开本机 " + selectable.size() + " 个 AI 模型，长按模型胶囊可直接试唤。");
         heroStatusView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
@@ -882,11 +920,18 @@ public class MainActivity extends Activity implements LogStore.Listener {
      */
     private static boolean shouldShowSecondaryCtsButton(String targetId) {
         return Prefs.TARGET_GOOGLE_VOICE.equals(targetId)
-                || Prefs.TARGET_GEMINI_APP.equals(targetId);
+                || Prefs.TARGET_GEMINI_APP.equals(targetId)
+                || Prefs.TARGET_GEMINI_LIVE.equals(targetId);
     }
 
     private void syncPrimaryAiViews() {
         String primaryId = Prefs.getInterceptReplaceTarget(this);
+        if (callModeRow != null) {
+            callModeRow.setVisibility(Prefs.TARGET_CHATGPT_APP_VOICE.equals(primaryId) ? View.VISIBLE : View.GONE);
+        }
+        if (geminiShareRow != null) {
+            geminiShareRow.setVisibility(Prefs.TARGET_GEMINI_LIVE.equals(primaryId) ? View.VISIBLE : View.GONE);
+        }
         String shortName = AiTargetCatalog.shortName(primaryId);
         boolean showCts = shouldShowSecondaryCtsButton(primaryId);
         if (heroPrimaryBtn != null) {
@@ -1527,13 +1572,11 @@ public class MainActivity extends Activity implements LogStore.Listener {
                 Prefs.isInterceptForceStopWithShizuku(this),
                 v -> Prefs.setInterceptForceStopWithShizuku(this, v));
 
-        interceptPkgsText = new TextView(this);
-        interceptPkgsText.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
-        interceptPkgsText.setTextColor(theme.textSecondary);
-        LinearLayout.LayoutParams plp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        plp.topMargin = dp(8);
-        card.addView(interceptPkgsText, plp);
+        btnVoiceRules = makeGridActionButton("管理语音规则", false);
+        btnCircleRules = makeGridActionButton("管理圈选规则", false);
+        btnVoiceRules.setOnClickListener(v -> rulesDialog(RuleType.VOICE).show());
+        btnCircleRules.setOnClickListener(v -> rulesDialog(RuleType.CIRCLE).show());
+        addUniformButtonPair(card, btnVoiceRules, btnCircleRules, 10);
 
         captureStatusText = new TextView(this);
         captureStatusText.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
@@ -1576,29 +1619,15 @@ public class MainActivity extends Activity implements LogStore.Listener {
         btnCaptureAdd.setVisibility(View.GONE);
         LinearLayout.LayoutParams b2 = new LinearLayout.LayoutParams(0, dp(38), 1f);
         b2.rightMargin = dp(8);
-        btnCaptureAdd.setOnClickListener(v -> {
-            String pkg = VolumeKeyAccessibilityService.getLastCapturedPkg();
-            if (!pkg.isEmpty()) {
-                Prefs.addCustomInterceptPackage(this, pkg);
-                LogStore.ok("已将 [" + pkg + "] 加入语音/官方助手拦截列表");
-                toast("已加入语音拦截: " + pkg);
-                refreshInterceptInfo();
-            }
-        });
+        btnCaptureAdd.setOnClickListener(v -> rulesDialog(RuleType.VOICE)
+                .toggleCaptured(VolumeKeyAccessibilityService.getLastCapturedPkg()));
         capActionRow.addView(btnCaptureAdd, b2);
 
         btnCaptureAddCircle = makeGridActionButton("加入圈选替换", false);
         btnCaptureAddCircle.setVisibility(View.GONE);
         LinearLayout.LayoutParams b3 = new LinearLayout.LayoutParams(0, dp(38), 1f);
-        btnCaptureAddCircle.setOnClickListener(v -> {
-            String pkg = VolumeKeyAccessibilityService.getLastCapturedPkg();
-            if (!pkg.isEmpty()) {
-                Prefs.addCustomCirclePackage(this, pkg);
-                LogStore.ok("已将 [" + pkg + "] 加入国产圈选替换列表");
-                toast("已加入圈选替换: " + pkg);
-                refreshInterceptInfo();
-            }
-        });
+        btnCaptureAddCircle.setOnClickListener(v -> rulesDialog(RuleType.CIRCLE)
+                .toggleCaptured(VolumeKeyAccessibilityService.getLastCapturedPkg()));
         capActionRow.addView(btnCaptureAddCircle, b3);
     }
 
@@ -2718,7 +2747,10 @@ public class MainActivity extends Activity implements LogStore.Listener {
         }
         GoogleTriggerEngine.triggerTargetAsync(this, targetId, "主界面实测", res -> {
             if (isFinishing() || isDestroyed() || heroStatusView == null) return;
-            if (res.ok) {
+            if (res.unconfirmed) {
+                heroStatusView.setText(res.channel);
+                heroStatusView.setTextColor(theme.warn);
+            } else if (res.ok) {
                 heroStatusView.setText("✓ " + res.targetName + " 成功 (" + res.channel + " · " + res.elapsedMs + "ms)");
                 heroStatusView.setTextColor(theme.ok);
             } else {
@@ -2728,25 +2760,16 @@ public class MainActivity extends Activity implements LogStore.Listener {
         });
     }
 
+    private InterceptRulesDialog rulesDialog(RuleType type) {
+        return new InterceptRulesDialog(this, theme, oemProfile, type, this::refreshInterceptInfo);
+    }
+
     private void refreshInterceptInfo() {
-        if (interceptPkgsText == null) return;
+        if (btnVoiceRules == null) return;
         Set<String> allVoice = oemProfile.allInterceptPackages(this);
         Set<String> allCircle = oemProfile.allCircleInterceptPackages(this);
-        StringBuilder sb = new StringBuilder("语音拦截包（" + oemProfile.romName + "）：");
-        int i = 0;
-        for (String p : allVoice) {
-            if (i++ > 0) sb.append(", ");
-            sb.append(p);
-        }
-        if (!allCircle.isEmpty()) {
-            sb.append("\n圈选替换包（").append(oemProfile.officialCircleName).append("）：");
-            int j = 0;
-            for (String p : allCircle) {
-                if (j++ > 0) sb.append(", ");
-                sb.append(p);
-            }
-        }
-        interceptPkgsText.setText(sb.toString());
+        btnVoiceRules.setText("管理语音规则 · " + allVoice.size());
+        btnCircleRules.setText("管理圈选规则 · " + allCircle.size());
 
         if (VolumeKeyAccessibilityService.isCapturing()) {
             captureStatusText.setVisibility(View.VISIBLE);
@@ -2759,10 +2782,10 @@ public class MainActivity extends Activity implements LogStore.Listener {
                 captureStatusText.setVisibility(View.VISIBLE);
                 String cls = VolumeKeyAccessibilityService.getLastCapturedClass();
                 captureStatusText.setText("✓ 刚捕捉到窗口：" + cap + (cls.isEmpty() ? "" : ("\n" + cls)));
-                btnCaptureAdd.setVisibility(allVoice.contains(cap) ? View.GONE : View.VISIBLE);
-                if (btnCaptureAddCircle != null) {
-                    btnCaptureAddCircle.setVisibility(allCircle.contains(cap) ? View.GONE : View.VISIBLE);
-                }
+                btnCaptureAdd.setVisibility(View.VISIBLE);
+                btnCaptureAddCircle.setVisibility(View.VISIBLE);
+                btnCaptureAdd.setText(rulesDialog(RuleType.VOICE).captureAction(cap, allVoice.contains(cap)));
+                btnCaptureAddCircle.setText(rulesDialog(RuleType.CIRCLE).captureAction(cap, allCircle.contains(cap)));
             } else {
                 captureStatusText.setVisibility(View.GONE);
                 btnCaptureAdd.setVisibility(View.GONE);
@@ -3075,6 +3098,21 @@ public class MainActivity extends Activity implements LogStore.Listener {
                 GlassUiKit.withAlpha(color, theme.dark ? 44 : 24),
                 GlassUiKit.withAlpha(color, 72),
                 12f));
+    }
+
+    private void addShareSwitch(LinearLayout row, String host, String title, String description,
+                                boolean initial, GlassUiKit.AppleSwitchView.OnCheckedChangeListener listener) {
+        GlassUiKit.AppleSwitchView toggle = addSwitchRow(row, title, description, initial, listener);
+        toggle.setAccessibilityDelegate(new View.AccessibilityDelegate() {
+            @Override public void onInitializeAccessibilityNodeInfo(
+                    View view, android.view.accessibility.AccessibilityNodeInfo info) {
+                super.onInitializeAccessibilityNodeInfo(view, info);
+                info.setClassName("android.widget.Switch");
+                info.setContentDescription(host + " " + title);
+                info.setCheckable(true);
+                info.setChecked(toggle.isChecked());
+            }
+        });
     }
 
     private GlassUiKit.AppleSwitchView addSwitchRow(

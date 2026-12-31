@@ -20,14 +20,18 @@ import android.os.VibrationEffect;
 import android.os.Vibrator;
 import android.provider.Settings;
 import com.gvoice.air.core.LogStore;
+import com.gvoice.air.core.MuseVoiceGuard.State;
 import com.gvoice.air.core.Prefs;
 import com.gvoice.air.core.RootBridge;
 import com.gvoice.air.core.ShizukuBridge;
+import com.gvoice.air.service.AppVoiceReturn;
+import com.gvoice.air.service.AppVoiceSession;
 import com.gvoice.air.service.VolumeKeyAccessibilityService;
 import java.lang.reflect.Method;
 import java.util.Locale;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicBoolean;
 import org.lsposed.hiddenapibypass.HiddenApiBypass;
 
 /**
@@ -45,13 +49,20 @@ public final class GoogleTriggerEngine {
 
     public static final class TriggerResult {
         public final boolean ok;
+        public final boolean unconfirmed;
         public final String targetName;
         public final String channel;
         public final String detail;
         public final long elapsedMs;
 
         public TriggerResult(boolean ok, String targetName, String channel, String detail, long elapsedMs) {
+            this(ok, targetName, channel, detail, elapsedMs, false);
+        }
+
+        private TriggerResult(boolean ok, String targetName, String channel, String detail,
+                              long elapsedMs, boolean unconfirmed) {
             this.ok = ok;
+            this.unconfirmed = unconfirmed;
             this.targetName = targetName;
             this.channel = channel;
             this.detail = detail;
@@ -70,10 +81,12 @@ public final class GoogleTriggerEngine {
     });
     private static final Handler MAIN = new Handler(Looper.getMainLooper());
     private static volatile long lastTriggerAtMs = 0L;
+    private static final AtomicBoolean MUSE_PENDING = new AtomicBoolean();
 
     private static final int VIS_OK = 1;
     private static final int VIS_FALSE_RETRYABLE = 0;
     private static final int VIS_ERROR_FATAL = -1;
+    private static final AtomicBoolean APP_VOICE_PENDING = new AtomicBoolean();
 
     private GoogleTriggerEngine() {}
 
@@ -112,14 +125,36 @@ public final class GoogleTriggerEngine {
         if (targetId == null || targetId.isEmpty() || Prefs.TARGET_NONE.equals(targetId)) return;
         final Context appCtx = ctx.getApplicationContext();
         long now = SystemClock.uptimeMillis();
+        // 队列前面可能还有其他助手在等待。过期的通话请求不能在用户离开后补开麦克风。
+        if (Prefs.isAppVoiceTarget(targetId)) {
+            if (now - lastTriggerAtMs < 320L || !APP_VOICE_PENDING.compareAndSet(false, true)) return;
+            lastTriggerAtMs = now;
+            long requested = SystemClock.elapsedRealtime();
+            EXEC.execute(() -> {
+                try {
+                    TriggerResult res = SystemClock.elapsedRealtime() - requested > 1500L
+                            ? finishFail(sourceTag, AiTargetCatalog.shortName(targetId), "通话请求已过期",
+                                    new StringBuilder(), requested)
+                            : triggerTargetSync(appCtx, targetId, sourceTag, fromBackground);
+                    if (cb != null) MAIN.post(() -> cb.onComplete(res));
+                } finally {
+                    APP_VOICE_PENDING.set(false);
+                }
+            });
+            return;
+        }
         if (now - lastTriggerAtMs < 320L) {
             return;
         }
+        boolean muse = Prefs.TARGET_MUSE_VOICE.equals(targetId);
+        if (muse && !MUSE_PENDING.compareAndSet(false, true)) return;
         lastTriggerAtMs = now;
         EXEC.execute(() -> {
-            TriggerResult res = triggerTargetSync(appCtx, targetId, sourceTag, fromBackground);
-            if (cb != null) {
-                MAIN.post(() -> cb.onComplete(res));
+            try {
+                TriggerResult res = triggerTargetSync(appCtx, targetId, sourceTag, fromBackground);
+                if (cb != null) MAIN.post(() -> cb.onComplete(res));
+            } finally {
+                if (muse) MUSE_PENDING.set(false);
             }
         });
     }
@@ -143,6 +178,9 @@ public final class GoogleTriggerEngine {
         }
         if (Prefs.TARGET_CTS.equals(targetId)) {
             return runCircleToSearch(ctx, item.shortName, sourceTag, fromBackground, t0);
+        }
+        if (Prefs.isAppVoiceTarget(targetId)) {
+            return runAppVoice(ctx, item, sourceTag, fromBackground, t0);
         }
         if (Prefs.TARGET_CHATGPT_VOICE.equals(targetId)) {
             return runChatGptVoice(ctx, item, sourceTag, fromBackground, t0);
@@ -259,6 +297,108 @@ public final class GoogleTriggerEngine {
         return finishFail(sourceTag, name, "圈选未触发(需设为默认助理)", trace, t0);
     }
 
+    /** 应用内通话与系统助理小窗各自独立，不切换默认助理。 */
+    private static TriggerResult runAppVoice(Context ctx, AiTargetCatalog.AiItem item,
+                                             String source, boolean fromBackground, long t0) {
+        StringBuilder trace = new StringBuilder();
+        String name = item.shortName;
+        String pkg = item.findInstalledPackage(ctx);
+        if (!AppVoiceSession.canStart(ctx)) return finishFail(source, name, "请先解锁", trace, t0);
+        boolean gemini = Prefs.TARGET_GEMINI_LIVE.equals(item.id);
+        boolean share = gemini && Prefs.requestGeminiScreenShare(ctx)
+                && item.id.equals(Prefs.getInterceptReplaceTarget(ctx));
+        if (gemini && Looper.myLooper() != Looper.getMainLooper() && VolumeKeyAccessibilityService.isRunning()
+                && googleVoiceServiceSelected(ctx)) {
+            AppVoiceSession overlay = new AppVoiceSession(item.id);
+            AppVoiceSession.Result result = overlay.openGeminiOverlay(share, () ->
+                    tryVisSessionWithRetry(false, false, 2, trace)
+                            || (ShizukuBridge.isGranted() && tryVisSessionWithRetry(false, true, 1, trace)));
+            trace.append(share ? "共享 " : "语音 ").append(overlay.overlayStatus()).append("; ");
+            switch (result) {
+                case IN_CALL:
+                    return finishOk(source, name, "已进入 Gemini Live 浮层通话", trace, t0);
+                case SHARE_REQUESTED:
+                    return finishOk(source, name, "已请求共享，请在系统中确认", trace, t0);
+                case NO_OVERLAY:
+                    trace.append("未显示 Google 浮层，尝试应用入口; ");
+                    break;
+                case CANCELLED:
+                    return finishFail(source, name, "已离开 Google 浮层，取消转接", trace, t0);
+                case UNCONFIRMED:
+                    return finishFail(source, name, "已请求 Live，未检测到通话控件", trace, t0);
+                default:
+                    return finishFail(source, name, share ? "请在浮层中点「与 Live 功能共享屏幕」"
+                            : "请在浮层中点「打开 Gemini Live」", trace, t0);
+            }
+        }
+        if (pkg.isEmpty()) return finishFail(source, name, "请先安装对应应用", trace, t0);
+        boolean backgroundOnly = !gemini && Build.VERSION.SDK_INT >= 34
+                && Prefs.getAppVoiceMode(ctx) != Prefs.CALL_FOREGROUND;
+        AppVoiceReturn previous = gemini ? null : AppVoiceReturn.capture(ctx, item.id, trace);
+        // 已有通话、授权丢失或前台任务不明时，后台入口不能再启动主屏 Activity。
+        if (backgroundOnly && previous == null) {
+            return finishFail(source, name, "未启动新通话，请检查现有通话、无障碍和 Shizuku", trace, t0);
+        }
+        if (previous != null) {
+            switch (previous.startInBackground(trace)) {
+                case SHARE_REQUESTED:
+                    return finishOk(source, name, "已请求共享，请在系统中确认", trace, t0);
+                case SHARE_UNAVAILABLE:
+                    return finishOk(source, name, "未确认系统共享页，可从通话中的「＋」手动共享", trace, t0);
+                case CONNECTED:
+                    return finishOk(source, name, "后台通话已接通", trace, t0);
+                case CANCELLED:
+                    return finishFail(source, name, "后台启动已取消", trace, t0);
+                case UNCONFIRMED:
+                    return finishFail(source, name, "未确认后台通话，请检查 ChatGPT 和后台对话设置", trace, t0);
+                case UNSUPPORTED:
+                    if (backgroundOnly) {
+                        return finishFail(source, name, "请检查麦克风授权，或选择「留在应用」", trace, t0);
+                    }
+                    trace.append("暂不支持副屏，使用应用入口; ");
+                    break;
+            }
+        }
+        Intent intent = buildLaunchIntent(ctx, pkg);
+        if (previous != null) intent.addFlags(Intent.FLAG_ACTIVITY_NO_ANIMATION);
+        if (!AppVoiceSession.canStart(ctx) || !launchActivityRobust(ctx, intent, pkg,
+                fromBackground, isRootActive(ctx), "应用主界面", trace)) {
+            return finishFail(source, name, "未打开应用", trace, t0);
+        }
+        if (Looper.myLooper() != Looper.getMainLooper() && VolumeKeyAccessibilityService.isRunning()) {
+            AppVoiceSession session = new AppVoiceSession(item.id);
+            switch (session.awaitCall()) {
+                case IN_CALL:
+                    if (!gemini && session.requestChatShare(trace)) {
+                        return finishOk(source, name, "已请求共享，请在系统中确认", trace, t0);
+                    }
+                    if (previous != null && session.startedHere() && previous.resumeAfterCall(trace)) {
+                        return finishOk(source, name, "通话已转后台", trace, t0);
+                    }
+                    if (share) return finishOk(source, name, "已进入通话，请从「＋」选择共享屏幕", trace, t0);
+                    return finishOk(source, name, "已进入语音通话界面", trace, t0);
+                case CANCELLED:
+                    return finishFail(source, name, "窗口已离开或请求已取消", trace, t0);
+                case UNCONFIRMED:
+                    return finishFail(source, name, "已请求通话，未检测到通话控件", trace, t0);
+                case MANUAL:
+                    break;
+            }
+        }
+        String button = Prefs.TARGET_CHATGPT_APP_VOICE.equals(item.id) ? "开始语音对话" : "打开 Gemini Live";
+        return finishFail(source, name, "请在应用内手动点「" + button + "」", trace, t0);
+    }
+
+    private static boolean googleVoiceServiceSelected(Context ctx) {
+        try {
+            String name = Settings.Secure.getString(ctx.getContentResolver(), "voice_interaction_service");
+            ComponentName service = name == null ? null : ComponentName.unflattenFromString(name);
+            return service != null && AssistantSetupHelper.PKG_GOOGLE.equals(service.getPackageName());
+        } catch (RuntimeException e) {
+            return false;
+        }
+    }
+
     private static TriggerResult runChatGptVoice(Context ctx, AiTargetCatalog.AiItem item,
                                                  String sourceTag, boolean fromBackground, long t0) {
         String pkg = item.findInstalledPackage(ctx);
@@ -329,23 +469,100 @@ public final class GoogleTriggerEngine {
         return finishFail(sourceTag, item.shortName, "无法启动 ChatGPT", trace, t0);
     }
 
-    /**
-     * Meta Muse 语音多级触发引擎（全自动降级，绝不卡死）：
-     * 1. 若 com.facebook.aura 声明了 VoiceInteractionService / ACTION_ASSIST -> Shizuku/Root 热切默认助理直唤语音；
-     * 2. 若声明了 ACTION_VOICE_COMMAND -> 直接拉起标准语音指令入口；
-     * 3. 动态探测导出语音 Activity，Root 模式下额外探测私有语音/通话 Activity 并 UID 0 穿透；
-     * 4. 必达兜底：拉起 Muse 主界面；若无障碍已运行，自动武装 4.5s 单次安全语音按钮点击（带已在通话防误挂保护）。
-     */
     private static TriggerResult runMuseVoice(Context ctx, AiTargetCatalog.AiItem item,
                                               String sourceTag, boolean fromBackground, long t0) {
         String pkg = item.findInstalledPackage(ctx);
         StringBuilder trace = new StringBuilder();
-        if (pkg.isEmpty()) {
-            trace.append("未安装 com.facebook.aura; ");
-            return finishFail(sourceTag, item.shortName, "未安装 Muse", trace, t0);
+        if (pkg.isEmpty()) return finishFail(sourceTag, item.shortName, "未安装 Muse", trace, t0);
+        if (!VolumeKeyAccessibilityService.canStartMuseVoice(ctx)) {
+            return finishFail(sourceTag, item.shortName, "请解锁后再唤醒 Muse", trace, t0);
         }
 
         boolean rootReady = isRootActive(ctx);
+        boolean observe = VolumeKeyAccessibilityService.isRunning() && Looper.myLooper() != Looper.getMainLooper();
+        if (observe) VolumeKeyAccessibilityService.setMuseVoiceInspection(true);
+        try {
+            State state = observe ? VolumeKeyAccessibilityService.inspectMuseVoice(false) : State.UNAVAILABLE;
+            String route = null;
+            if (state == State.OUTSIDE || state == State.UNAVAILABLE) {
+                route = requestMuseVoice(ctx, pkg, fromBackground, rootReady, trace);
+                if (route != null) {
+                    trace.append("已请求 ").append(route).append("; ");
+                    // 系统可能长期保留已显示的旧会话。Binder 返回 true 只说明请求已受理。
+                    if (observe) state = awaitMuseWindow(1200L);
+                }
+            }
+            if (state == State.UNAVAILABLE && route != null) {
+                return unconfirmedMuse(sourceTag, item.shortName, trace, t0);
+            }
+            if (state == State.OUTSIDE || state == State.UNAVAILABLE) {
+                if (Thread.currentThread().isInterrupted() || !VolumeKeyAccessibilityService.canStartMuseVoice(ctx)) {
+                    return finishFail(sourceTag, item.shortName, "已取消唤醒", trace, t0);
+                }
+                trace.append("未检测到浮层，尝试主界面; ");
+                if (!launchActivityRobust(ctx, buildLaunchIntent(ctx, pkg), pkg, fromBackground, rootReady,
+                        "Muse 主界面", trace)) {
+                    return finishFail(sourceTag, item.shortName, "无法启动 Muse", trace, t0);
+                }
+                if (!observe) return unconfirmedMuse(sourceTag, item.shortName, trace, t0);
+                state = State.OUTSIDE;
+            }
+
+            long deadline = SystemClock.uptimeMillis() + 4500L;
+            boolean entered = false;
+            boolean allowClick = true;
+            do {
+                if (state == State.OVERLAY_CALL || state == State.CONNECTED) {
+                    return finishOk(sourceTag, item.shortName,
+                            state == State.OVERLAY_CALL ? "Muse 小窗已进入语音通话" : "Muse 语音通话已连接", trace, t0);
+                }
+                if (state == State.UNAVAILABLE) return unconfirmedMuse(sourceTag, item.shortName, trace, t0);
+                if (state == State.OUTSIDE && entered) break;
+                if (state != State.OUTSIDE) entered = true;
+                if (allowClick && (state == State.CLICKED || state == State.CONNECTING)) {
+                    if (state == State.CLICKED) trace.append("已点击语音通话; ");
+                    allowClick = false;
+                    deadline = SystemClock.uptimeMillis() + 4500L;
+                }
+                if (!pauseMuseCheck(140L)) break;
+                state = VolumeKeyAccessibilityService.inspectMuseVoice(allowClick);
+            } while (SystemClock.uptimeMillis() < deadline);
+            return finishFail(sourceTag, item.shortName,
+                    entered ? "未确认 Muse 通话接通" : "未检测到 Muse 窗口", trace, t0);
+        } finally {
+            if (observe) VolumeKeyAccessibilityService.setMuseVoiceInspection(false);
+        }
+    }
+
+    private static State awaitMuseWindow(long timeoutMs) {
+        long deadline = SystemClock.uptimeMillis() + timeoutMs;
+        do {
+            State state = VolumeKeyAccessibilityService.inspectMuseVoice(false);
+            if (state != State.OUTSIDE) return state;
+            if (!pauseMuseCheck(90L)) break;
+        } while (SystemClock.uptimeMillis() < deadline);
+        return State.OUTSIDE;
+    }
+
+    private static boolean pauseMuseCheck(long delayMs) {
+        try {
+            Thread.sleep(delayMs);
+            return true;
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return false;
+        }
+    }
+
+    private static TriggerResult unconfirmedMuse(String source, String name, StringBuilder trace, long t0) {
+        String message = "已请求 Muse 语音，未能通过无障碍确认";
+        LogStore.warn("[" + source + "] " + message + " | " + trace);
+        return new TriggerResult(false, name, message, trace.toString(), elapsed(t0), true);
+    }
+
+    /** 按原有优先级请求语音入口。实际显示结果由前台窗口确认。 */
+    private static String requestMuseVoice(Context ctx, String pkg, boolean fromBackground,
+                                            boolean rootReady, StringBuilder trace) {
         boolean shizukuReady = ShizukuBridge.isGranted();
         String visComp = AssistantSetupHelper.resolveVoiceInteractionService(ctx, pkg);
         String assistComp = AssistantSetupHelper.resolveAssistActivity(ctx, pkg);
@@ -360,25 +577,27 @@ public final class GoogleTriggerEngine {
                 if (AssistantSetupHelper.switchDefaultAssistantPrivileged(ctx, pkg)) {
                     museIsDefault = true;
                     trace.append("热切默认助理=Muse; ");
-                    try { Thread.sleep(200); } catch (InterruptedException ignored) {}
+                    if (!pauseMuseCheck(200L)) return null;
                 }
             }
             if (museIsDefault) {
+                if (!VolumeKeyAccessibilityService.canStartMuseVoice(ctx)) return null;
                 if (!visComp.isEmpty()) {
                     if (tryVisSessionWithRetry(false, false, 2, trace)) {
-                        return finishOk(sourceTag, item.shortName, "Muse 语音浮层 (VIS)", trace, t0);
+                        return "Muse 语音浮层 (VIS)";
                     }
                     if (shizukuReady && tryVisSessionWithRetry(false, true, 2, trace)) {
-                        return finishOk(sourceTag, item.shortName, "Muse 语音浮层 (Shizuku)", trace, t0);
+                        return "Muse 语音浮层 (Shizuku)";
                     }
                 }
+                if (!VolumeKeyAccessibilityService.canStartMuseVoice(ctx)) return null;
                 if ((rootReady || shizukuReady) && tryPrivilegedKeyAssist(rootReady, shizukuReady, trace)) {
-                    return finishOk(sourceTag, item.shortName, "Muse 语音 (Assist)", trace, t0);
+                    return "Muse 语音 (Assist)";
                 }
                 if (!assistComp.isEmpty()) {
                     Intent assist = new Intent(Intent.ACTION_ASSIST).setPackage(pkg);
                     if (launchActivityRobust(ctx, assist, pkg, fromBackground, rootReady, "Muse ASSIST", trace)) {
-                        return finishOk(sourceTag, item.shortName, "Muse 语音 (ACTION_ASSIST)", trace, t0);
+                        return "Muse 语音 (ACTION_ASSIST)";
                     }
                 }
             }
@@ -390,7 +609,7 @@ public final class GoogleTriggerEngine {
         if (voiceCmdCn != null) {
             voiceCmd.setComponent(voiceCmdCn);
             if (launchActivityRobust(ctx, voiceCmd, pkg, fromBackground, rootReady, "Muse VOICE_COMMAND", trace)) {
-                return finishOk(sourceTag, item.shortName, "Muse 语音指令入口", trace, t0);
+                return "Muse 语音指令入口";
             }
         }
 
@@ -400,7 +619,7 @@ public final class GoogleTriggerEngine {
             Intent voiceIntent = new Intent().setComponent(exportedVoice);
             if (launchActivityRobust(ctx, voiceIntent, pkg, fromBackground, rootReady,
                     "Muse 导出语音(" + exportedVoice.getShortClassName() + ")", trace)) {
-                return finishOk(sourceTag, item.shortName, "Muse 语音直达", trace, t0);
+                return "Muse 语音直达";
             }
         }
         if (rootReady) {
@@ -408,27 +627,10 @@ public final class GoogleTriggerEngine {
             if (privVoice != null && tryPrivilegedAmStart(
                     "am start --user 0 -n '" + privVoice.flattenToString() + "' -f 0x10000000",
                     true, false, trace)) {
-                return finishOk(sourceTag, item.shortName, "Root 穿透 Muse 语音", trace, t0);
+                return "Root 穿透 Muse 语音";
             }
         }
-
-        // 4. 必达兜底：打开 Muse 主界面；若无障碍已开启，自动武装 4.5s 单次安全语音按钮点击
-        boolean a11yArmed = VolumeKeyAccessibilityService.armAutoTapMuseVoice(4500L);
-        if (a11yArmed) {
-            trace.append("A11y自动点语音=已武装(4.5s); ");
-        } else {
-            trace.append("A11y未连接(直开主界面); ");
-        }
-
-        Intent launch = buildLaunchIntent(ctx, pkg);
-        if (launchActivityRobust(ctx, launch, pkg, fromBackground, rootReady, "Muse 主界面", trace)) {
-            return finishOk(sourceTag, item.shortName,
-                    a11yArmed ? "已打开 Muse（自动点进语音）" : "已打开 Muse 主界面",
-                    trace, t0);
-        }
-
-        VolumeKeyAccessibilityService.disarmAutoTapMuseVoice();
-        return finishFail(sourceTag, item.shortName, "无法启动 Muse", trace, t0);
+        return null;
     }
 
     /**
@@ -704,7 +906,9 @@ public final class GoogleTriggerEngine {
                                                              StringBuilder trace) {
         if (cn != null) {
             String comp = cn.flattenToString();
-            if (tryPrivilegedAmStart("am start --user 0 -n '" + comp + "' -f 0x10200000", rootReady, shizukuReady, trace)) {
+            String flags = intent != null && (intent.getFlags() & Intent.FLAG_ACTIVITY_NO_ANIMATION) != 0
+                    ? "0x10210000" : "0x10200000";
+            if (tryPrivilegedAmStart("am start --user 0 -n '" + comp + "' -f " + flags, rootReady, shizukuReady, trace)) {
                 return true;
             }
         }
